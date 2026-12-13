@@ -1,3 +1,67 @@
+name: Compilar Spotify Radio corrigido - v3
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/compilar-spotify-radio.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Baixar versao oficial
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git clone --branch v0.3.2 --single-branch https://github.com/c4k3ss/GTA-VI-Spotify-Radio.git source
+          Set-Location source
+          git rev-parse HEAD
+          git fetch origin refs/pull/5/head
+          git cat-file -e '3d2a2fcecaa4cd9973c6c3fa42fe3c1f873a8608^{commit}'
+      - name: Testar versao oficial e aplicar PR 5
+        shell: pwsh
+        working-directory: source/asi
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $target = 'x86_64-pc-windows-msvc'
+          $test = 'icon::tests::embedded_icon_and_optional_overrides'
+          rustup show
+          rustup target add $target
+          $base = (git rev-parse HEAD).Trim()
+          $listing = @(cargo test --release --locked --target $target --lib -- --list)
+          if ($listing -notcontains "${test}: test") { throw 'Known test not found in official version' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --release --locked --target $target --lib -- $test --exact --test-threads=1 --nocapture
+          $baseline = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $true
+          Write-Host "Official test exit: $baseline"
+          git config user.name 'Local build'
+          git config user.email 'build@example.invalid'
+          git cherry-pick --no-commit 3d2a2fcecaa4cd9973c6c3fa42fe3c1f873a8608
+          git diff --cached --stat
+          $changed = @(git diff --cached --name-only)
+          if ($changed -contains 'asi/src/icon.rs') { throw 'Unexpected change to icon.rs' }
+          "BASE_COMMIT=$base" >> $env:GITHUB_ENV
+          "BASELINE_EXIT=$baseline" >> $env:GITHUB_ENV
+      - name: Validar patch e compilar Windows x64
+        shell: pwsh
+        working-directory: source/asi
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $target = 'x86_64-pc-windows-msvc'
+          $test = 'icon::tests::embedded_icon_and_optional_overrides'
+          $listing = @(cargo test --release --locked --target $target --lib -- --list)
+          foreach ($required in @($test, 'songs::tests::a_song_id_gives_the_helpers_keys', 'songs::tests::on_foot_only_our_station_gets_our_text')) {
+            if ($listing -notcontains "${required}: test") { throw "Missing test: $required" }
+          }
           $PSNativeCommandUseErrorActionPreference = $false
           cargo test --release --locked --target $target --lib -- $test --exact --test-threads=1 --nocapture
           $patched = $LASTEXITCODE
