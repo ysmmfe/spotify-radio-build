@@ -1,0 +1,56 @@
+name: Compilar Spotify Radio corrigido
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/compilar-spotify-radio.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Baixar codigo oficial e aplicar PR 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git clone --branch v0.3.2 --single-branch https://github.com/c4k3ss/GTA-VI-Spotify-Radio.git source
+          Set-Location source
+          git fetch origin refs/pull/5/head
+          $patch = '3d2a2fcecaa4cd9973c6c3fa42fe3c1f873a8608'
+          git cat-file -e "$patch^{commit}"
+          git config user.name 'Local build'
+          git config user.email 'build@example.invalid'
+          git cherry-pick --no-commit $patch
+          git diff --cached --stat
+      - name: Testar e compilar Windows x64
+        shell: pwsh
+        working-directory: source/asi
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $target = 'x86_64-pc-windows-msvc'
+          rustup show
+          rustup target add $target
+          cargo test --release --locked --target $target
+          cargo build --release --locked --target $target
+          $dll = "target/$target/release/vi_radio.dll"
+          if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'DLL not found' }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'resultado'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $asi = Join-Path $out 'vi_radio.asi'
+          Copy-Item -LiteralPath $dll -Destination $asi
+          $hash = (Get-FileHash -LiteralPath $asi -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  vi_radio.asi" | Set-Content (Join-Path $out 'SHA256.txt') -Encoding ascii
+      - name: Disponibilizar ASI
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vi_radio-corrigido
+          path: resultado/
+          if-no-files-found: error
+          retention-days: 7
