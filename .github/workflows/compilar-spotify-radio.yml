@@ -1,4 +1,4 @@
-name: Compilar Spotify Radio corrigido - v3
+name: Compilar Spotify Radio exclusivo - v4
 
 on:
   workflow_dispatch:
@@ -50,6 +50,85 @@ jobs:
           if ($changed -contains 'asi/src/icon.rs') { throw 'Unexpected change to icon.rs' }
           "BASE_COMMIT=$base" >> $env:GITHUB_ENV
           "BASELINE_EXIT=$baseline" >> $env:GITHUB_ENV
+      - name: Aplicar modo exclusivo experimental
+        shell: pwsh
+        working-directory: source/asi
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $file = (Resolve-Path 'src/link.rs').Path
+          $script:code = [IO.File]::ReadAllText($file).Replace("`r`n", "`n")
+          function Replace-Once([string]$old, [string]$new) {
+            $count = [regex]::Matches($script:code, [regex]::Escape($old)).Count
+            if ($count -ne 1) { throw "Exclusive patch anchor mismatch ($count): $old" }
+            $script:code = $script:code.Replace($old, $new)
+          }
+          Replace-Once 'static WORLD_RADIOS: AtomicBool = AtomicBool::new(false);' @'
+          static WORLD_RADIOS: AtomicBool = AtomicBool::new(false);
+          static EXCLUSIVE_PLAYBACK: AtomicBool = AtomicBool::new(false);
+
+          fn exclusive_want(want: bool, stream_active: bool, exclusive: bool) -> bool {
+              want && (!exclusive || stream_active)
+          }
+
+          fn exclusive_pause(exclusive: bool, want: bool, playing: bool) -> bool {
+              exclusive && !want && playing
+          }
+          '@
+          Replace-Once 'pause_on_start: bool,' 'exclusive_game_playback: bool, pause_on_start: bool,'
+          Replace-Once 'pause_on_start: true, start_check: None,' 'exclusive_game_playback: false, pause_on_start: true, start_check: None,'
+          Replace-Once 'l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);' @'
+          l.exclusive_game_playback = toml_bool(&toml, "exclusive_game_playback").unwrap_or(false);
+          EXCLUSIVE_PLAYBACK.store(l.exclusive_game_playback, Ordering::Relaxed);
+          l.pause_on_start = l.exclusive_game_playback || toml_bool(&toml, "pause_on_start").unwrap_or(true);
+          if l.exclusive_game_playback { log("link: exclusive_game_playback = true (experimental)"); }
+          '@
+          Replace-Once 'let want = by_radio || by_game;' 'let want = exclusive_want(by_radio || by_game, plays, self.exclusive_game_playback);'
+          Replace-Once 'by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))' 'exclusive_want(by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed)), plays, EXCLUSIVE_PLAYBACK.load(Ordering::Relaxed))'
+          Replace-Once 'let grace = inj && !want && self.ours_playing' 'let grace = !self.exclusive_game_playback && inj && !want && self.ours_playing'
+          Replace-Once 'self.vol.tick(want && inj, grace, self.last_playing);' @'
+          // Keep an existing attenuation during the transition until GSMTC reports a pause.
+          let exclusive_hold = self.exclusive_game_playback && !want && inj && self.last_playing;
+          self.vol.tick(want && inj, grace || exclusive_hold, self.last_playing);
+          '@
+          Replace-Once 'let mut playing = status == Status::Playing;' @'
+          let mut playing = status == Status::Playing;
+          if exclusive_pause(self.exclusive_game_playback, want && inj, playing) {
+              // Take control even if playback was started manually after game startup.
+              if s.TryPauseAsync()?.join()? {
+                  log("link: exclusive: Spotify pause accepted");
+              }
+              // Do not restore volume on the strength of a command acknowledgement alone.
+              self.last_playing = playing;
+              self.ours_playing = false;
+              return Ok(());
+          }
+          if self.exclusive_game_playback && !inj {
+              self.last_playing = playing;
+              return Ok(());
+          }
+          '@
+          Replace-Once 'if l.ours_playing && crate::inject::installed() && !(l.was_playing && !l.pause_on_start) {' 'if (l.ours_playing || l.exclusive_game_playback) && crate::inject::installed() && !(l.was_playing && !l.pause_on_start) {'
+          $script:code += @'
+
+          #[cfg(test)]
+          mod exclusive_tests {
+              use super::{exclusive_want, exclusive_pause};
+              #[test]
+              fn exclusive_policy() {
+                  assert!(exclusive_want(true, true, true));
+                  assert!(!exclusive_want(true, false, true));
+                  assert!(!exclusive_want(false, true, true));
+                  assert!(exclusive_want(true, false, false));
+                  assert!(exclusive_pause(true, false, true));
+                  assert!(!exclusive_pause(true, true, true));
+                  assert!(!exclusive_pause(true, false, false));
+                  assert!(!exclusive_pause(false, false, true));
+              }
+          }
+          '@
+          [IO.File]::WriteAllText($file, $script:code, [Text.UTF8Encoding]::new($false))
+          git diff -- src/link.rs
       - name: Validar patch e compilar Windows x64
         shell: pwsh
         working-directory: source/asi
@@ -59,7 +138,7 @@ jobs:
           $target = 'x86_64-pc-windows-msvc'
           $test = 'icon::tests::embedded_icon_and_optional_overrides'
           $listing = @(cargo test --release --locked --target $target --lib -- --list)
-          foreach ($required in @($test, 'songs::tests::a_song_id_gives_the_helpers_keys', 'songs::tests::on_foot_only_our_station_gets_our_text')) {
+          foreach ($required in @($test, 'songs::tests::a_song_id_gives_the_helpers_keys', 'songs::tests::on_foot_only_our_station_gets_our_text', 'link::exclusive_tests::exclusive_policy')) {
             if ($listing -notcontains "${required}: test") { throw "Missing test: $required" }
           }
           $PSNativeCommandUseErrorActionPreference = $false
@@ -78,7 +157,7 @@ jobs:
           } else {
             throw "Unexpected test failure: official=$baseline patched=$patched. No artifact will be produced."
           }
-          foreach ($required in @('songs::tests::a_song_id_gives_the_helpers_keys', 'songs::tests::on_foot_only_our_station_gets_our_text')) {
+          foreach ($required in @('songs::tests::a_song_id_gives_the_helpers_keys', 'songs::tests::on_foot_only_our_station_gets_our_text', 'link::exclusive_tests::exclusive_policy')) {
             cargo test --release --locked --target $target --lib -- $required --exact --test-threads=1 --nocapture
           }
           cargo build --release --locked --target $target
@@ -97,13 +176,14 @@ jobs:
             "Official isolated test exit: $baseline"
             "Patched isolated test exit: $patched"
             "Excluded test: $excluded"
-            'Other non-ignored library tests and both song regression tests passed.'
+            'Other non-ignored library tests, song regression tests and exclusive policy test passed.'
+            'Exclusive playback patch: v4; pause detection uses actual station stream activity, not a pause-menu hook.'
             'Keep the original ASI outside the mods folder. Disable auto_update for this test.'
           ) | Set-Content (Join-Path $out 'BUILD-REPORT.txt') -Encoding utf8
       - name: Disponibilizar ASI experimental
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: vi_radio-experimental-pr5
+          name: vi_radio-experimental-exclusive-v4
           path: resultado/
           if-no-files-found: error
           retention-days: 7
